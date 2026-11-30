@@ -626,6 +626,32 @@ func TestSamplerForRatio(t *testing.T) {
 	}
 }
 
+func TestHandleBeforeInit(t *testing.T) {
+	o := New(WithBind("127.0.0.1:0"))
+	err := o.Handle("/debug/ping", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	if err == nil {
+		t.Fatal("Handle before Init succeeded")
+	}
+}
+
+func TestHandleServesAddedRoute(t *testing.T) {
+	o := New(WithBind("127.0.0.1:0"))
+	fw := newTestFW(t, o)
+	initFW(t, fw)
+	if err := o.Handle("/debug/ping", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})); err != nil {
+		t.Fatal(err)
+	}
+	startHTTP(t, o)
+	code, _ := get(t, "http://"+o.Address()+"/debug/ping")
+	if code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", code)
+	}
+}
+
 func TestInitDoesNotListen(t *testing.T) {
 	o := New(WithBind("127.0.0.1:0"))
 	fw := newTestFW(t, o)
