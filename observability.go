@@ -702,6 +702,27 @@ func (c *Observability) Shutdown(ctx context.Context) error {
 	return nil
 }
 
+// Handle adds an operator route on the same server as /livez and /metrics.
+// A component calls it from its own Init. That runs after this component's
+// Init and before Run binds, which is the only window where the mux still
+// accepts registrations. pattern uses net/http ServeMux syntax.
+func (c *Observability) Handle(pattern string, h http.Handler) error {
+	if pattern == "" || h == nil {
+		return errors.New("cf_observability: Handle requires a pattern and a handler")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.initialized || c.running || c.handler == nil {
+		return errors.New("cf_observability: Handle is only valid after Init and before Run")
+	}
+	mux, ok := c.handler.(*http.ServeMux)
+	if !ok {
+		return errors.New("cf_observability: operator handler is not a ServeMux")
+	}
+	mux.Handle(pattern, h)
+	return nil
+}
+
 // Address returns the bound address of the HTTP server, or "" if neither
 // health checks nor metrics are enabled, Init has not run, or Run has not
 // bound yet. It is useful for building Kubernetes probe configs at runtime
