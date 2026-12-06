@@ -237,7 +237,12 @@ func overlayConfig(o *options, cfg ObservabilityConfig) {
 //     builds a tracer provider, installs it as the global provider (components
 //     trace via otel.Tracer), and flushes it at Shutdown.
 type Observability struct {
-	mu                 sync.Mutex
+	mu sync.Mutex
+	// reloadMu serializes tracer provider replacement. Building a provider and
+	// flushing the replaced one talk to the collector, which is slow, so they
+	// must not run under mu: readyz, metrics scrapes, Address and
+	// TracerProvider take mu. reloadMu is never taken by those readers.
+	reloadMu           sync.Mutex
 	fw                 *cf.CaerusFramework
 	logger             *slog.Logger
 	loggerSet          bool
@@ -266,6 +271,19 @@ type Observability struct {
 // httpDrainTimeout is how long Run waits for in-flight probe/scrape requests
 // when the framework cancels the run context.
 const httpDrainTimeout = 5 * time.Second
+
+// tracingBuildTimeout bounds creating a tracer provider during a reload.
+const tracingBuildTimeout = 10 * time.Second
+
+// tracingShutdownTimeout bounds flushing a replaced tracer provider. The flush
+// talks to the collector being replaced, which is often the reason for the
+// reload and may be down; without a bound it would wait out the exporter's own
+// retry policy.
+var tracingShutdownTimeout = 5 * time.Second
+
+// buildTracerProvider is newTracerProvider; tests replace it to make the build
+// slow on purpose.
+var buildTracerProvider = newTracerProvider
 
 // namedHealth pairs a component's name with its HealthProvider.
 type namedHealth struct {
@@ -387,8 +405,16 @@ func (c *Observability) Init(ctx context.Context, fw *cf.CaerusFramework) error 
 	if c.tracing {
 		if c.traceEndpoint == "" {
 			c.logger.Info("cf_observability: tracing disabled (no trace endpoint configured)")
-		} else if err := c.reconcileTracingLocked(); err != nil {
-			return err
+		} else {
+			// Startup: nothing reads c.mu yet (the HTTP server binds in Run),
+			// so building under the lock is safe here.
+			tp, err := buildTracerProvider(ctx, c.traceEndpoint, c.serviceName, c.traceInsecure, c.traceCAFile, c.sampleRatio)
+			if err != nil {
+				return err
+			}
+			c.tp = tp
+			otel.SetTracerProvider(tp)
+			c.logTracingEnabled()
 		}
 	}
 
@@ -572,39 +598,87 @@ func (c *Observability) applyConfigLocked(cfg ObservabilityConfig) {
 	}
 }
 
-// reconcileTracingLocked starts or stops the tracer provider to match the
-// current tracing config. Callers must hold c.mu. A failed provider build
-// returns the error and keeps the previous state (last-good).
-func (c *Observability) reconcileTracingLocked() error {
-	if c.tracing && c.traceEndpoint != "" {
-		tp, err := newTracerProvider(context.Background(), c.traceEndpoint, c.serviceName, c.traceInsecure, c.traceCAFile, c.sampleRatio)
+// logTracingEnabled logs the active tracing settings. Callers must hold c.mu.
+func (c *Observability) logTracingEnabled() {
+	c.logger.Info("cf_observability: tracing enabled",
+		"endpoint", c.traceEndpoint,
+		"service", c.serviceName,
+		"insecure", c.traceInsecure,
+		"sample_ratio", c.sampleRatio,
+	)
+}
+
+// reconcileTracing starts, replaces or stops the tracer provider to match the
+// tracing config that OnConfigReload just applied. The caller holds reloadMu
+// and not c.mu.
+//
+// Locking: the new provider is built and the replaced one is flushed without
+// c.mu, because both talk to the collector. c.mu is taken only to read the
+// settings and to swap the pointer. A failed build returns the error and
+// leaves the previous provider in place (last-good).
+func (c *Observability) reconcileTracing() error {
+	c.mu.Lock()
+	want := c.tracing && c.traceEndpoint != ""
+	hasTP := c.tp != nil
+	endpoint, service, insecure := c.traceEndpoint, c.serviceName, c.traceInsecure
+	caFile, ratio := c.traceCAFile, c.sampleRatio
+	c.mu.Unlock()
+
+	var next *trace.TracerProvider
+	switch {
+	case want:
+		ctx, cancel := context.WithTimeout(context.Background(), tracingBuildTimeout)
+		tp, err := buildTracerProvider(ctx, endpoint, service, insecure, caFile, ratio)
+		cancel()
 		if err != nil {
 			return err
 		}
-		old := c.tp
-		c.tp = tp
-		otel.SetTracerProvider(tp)
-		c.logger.Info("cf_observability: tracing enabled",
-			"endpoint", c.traceEndpoint,
-			"service", c.serviceName,
-			"insecure", c.traceInsecure,
-			"sample_ratio", c.sampleRatio,
-		)
-		if old != nil {
-			_ = old.Shutdown(context.Background())
+		next = tp
+	case hasTP:
+		// Disabling: fall through to the swap with next == nil.
+	default:
+		return nil
+	}
+
+	c.mu.Lock()
+	if c.fw == nil {
+		// Shut down while the provider was being built; do not install it.
+		c.mu.Unlock()
+		if next != nil {
+			c.shutdownTracerProvider(next)
 		}
 		return nil
 	}
-	if c.tp != nil {
-		old := c.tp
-		c.tp = nil
+	old := c.tp
+	c.tp = next
+	if next != nil {
+		otel.SetTracerProvider(next)
+		c.logTracingEnabled()
+	} else {
 		// Reset the global so late otel.Tracer calls do not hit a shut-down
 		// provider; a sampler-only provider drops spans cheaply.
 		otel.SetTracerProvider(trace.NewTracerProvider(trace.WithSampler(trace.NeverSample())))
 		c.logger.Info("cf_observability: tracing disabled")
-		_ = old.Shutdown(context.Background())
+	}
+	c.mu.Unlock()
+
+	if old != nil {
+		c.shutdownTracerProvider(old)
 	}
 	return nil
+}
+
+// shutdownTracerProvider flushes and stops tp, waiting at most
+// tracingShutdownTimeout. Call it without c.mu.
+func (c *Observability) shutdownTracerProvider(tp *trace.TracerProvider) {
+	ctx, cancel := context.WithTimeout(context.Background(), tracingShutdownTimeout)
+	defer cancel()
+	if err := tp.Shutdown(ctx); err != nil {
+		c.mu.Lock()
+		log := c.logger
+		c.mu.Unlock()
+		log.Warn("cf_observability: replaced tracer provider did not flush cleanly", "err", err)
+	}
 }
 
 // OnConfigReload implements cf.ConfigReloader. It applies a freshly loaded
@@ -622,6 +696,9 @@ func (c *Observability) OnConfigReload(source string, cfg any) {
 	if !ok {
 		return
 	}
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
+
 	c.mu.Lock()
 	if c.fw == nil {
 		// Pre-Init notification from the configuration stage: Init applies the
@@ -636,20 +713,27 @@ func (c *Observability) OnConfigReload(source string, cfg any) {
 	tracingChanged := c.tracing != prevTracing || c.traceEndpoint != prevEndpoint ||
 		c.serviceName != prevService || c.traceInsecure != prevInsecure ||
 		c.traceCAFile != prevCA || c.sampleRatio != prevRatio
-	var tracingErr error
-	if tracingChanged {
-		tracingErr = c.reconcileTracingLocked()
-		if tracingErr != nil {
-			c.tracing, c.traceEndpoint, c.serviceName = prevTracing, prevEndpoint, prevService
-			c.traceInsecure, c.traceCAFile, c.sampleRatio = prevInsecure, prevCA, prevRatio
-		}
-	}
 	restart := !bindsEqual(c.binds, prevBinds) || c.healthChecks != prevHealth || c.metrics != prevMetrics
 	newBinds, newHealth, newMetrics := c.binds, c.healthChecks, c.metrics
 	c.mu.Unlock()
 
+	var tracingErr error
+	if tracingChanged {
+		// Slow: builds the new provider and flushes the old one without c.mu.
+		tracingErr = c.reconcileTracing()
+		if tracingErr != nil {
+			c.mu.Lock()
+			c.tracing, c.traceEndpoint, c.serviceName = prevTracing, prevEndpoint, prevService
+			c.traceInsecure, c.traceCAFile, c.sampleRatio = prevInsecure, prevCA, prevRatio
+			c.mu.Unlock()
+		}
+	}
+
 	if tracingErr != nil {
-		c.logger.Error("cf_observability: tracing reload rejected; keeping previous provider", "err", tracingErr)
+		c.mu.Lock()
+		log := c.logger
+		c.mu.Unlock()
+		log.Error("cf_observability: tracing reload rejected; keeping previous provider", "err", tracingErr)
 	}
 	if restart {
 		c.logger.Warn("cf_observability: HTTP endpoint changes need a restart to apply",
